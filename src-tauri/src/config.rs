@@ -8,6 +8,9 @@ pub struct Config {
     pub roots: Vec<String>,
     pub last_root: Option<String>,
     pub settings: Settings,
+    pub pinned: Vec<String>,
+    /// Folders skipped when scanning.
+    pub hidden: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -22,6 +25,10 @@ pub struct Settings {
     pub scan_depth: u32,
     pub terminal: String,
     pub editor: String,
+    pub close_to_tray: bool,
+    pub start_with_windows: bool,
+    pub notifications: bool,
+    pub clipboard_suggest: bool,
 }
 
 impl Default for Settings {
@@ -36,6 +43,10 @@ impl Default for Settings {
             scan_depth: 1,
             terminal: "auto".into(),
             editor: "code".into(),
+            close_to_tray: false,
+            start_with_windows: false,
+            notifications: true,
+            clipboard_suggest: true,
         }
     }
 }
@@ -75,16 +86,42 @@ impl Settings {
 pub struct ConfigStore {
     file: PathBuf,
     pub data: Config,
+    /// Set when config.json could not be read; holds the backup's path.
+    pub warning: Option<String>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl ConfigStore {
     pub fn load(dir: PathBuf) -> Self {
         let file = dir.join("config.json");
         let existed = file.exists();
-        let mut data: Config = fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut warning = None;
+        let mut data = if existed {
+            let parsed = fs::read_to_string(&file).ok().and_then(|s| {
+                // Notepad and some editors save UTF-8 with a BOM, which serde rejects.
+                serde_json::from_str::<Config>(s.trim_start_matches('\u{feff}')).ok()
+            });
+            match parsed {
+                Some(c) => c,
+                None => {
+                    // Keep the unreadable file: the next save would otherwise
+                    // overwrite every root the user had.
+                    let backup = file.with_file_name(format!("config.json.corrupt-{}", unix_now()));
+                    if fs::copy(&file, &backup).is_ok() {
+                        warning = Some(backup.display().to_string());
+                    }
+                    Config::default()
+                }
+            }
+        } else {
+            Config::default()
+        };
         data.settings = data.settings.sanitize();
 
         if !existed {
@@ -109,20 +146,27 @@ impl ConfigStore {
             }
             data.last_root = data.roots.first().cloned();
         }
-        let store = ConfigStore { file, data };
+        let store = ConfigStore {
+            file,
+            data,
+            warning,
+        };
         if !existed {
-            store.save();
+            let _ = store.save();
         }
         store
     }
 
-    pub fn save(&self) {
+    /// Write to a temp file and rename it over config.json, so a crash or
+    /// power cut mid-write can't leave a truncated file behind.
+    pub fn save(&self) -> Result<(), String> {
         if let Some(dir) = self.file.parent() {
-            let _ = fs::create_dir_all(dir);
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        if let Ok(s) = serde_json::to_string_pretty(&self.data) {
-            let _ = fs::write(&self.file, s);
-        }
+        let s = serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string())?;
+        let tmp = self.file.with_file_name("config.json.tmp");
+        fs::write(&tmp, s).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &self.file).map_err(|e| e.to_string())
     }
 }
 
@@ -153,5 +197,40 @@ mod tests {
         assert_eq!((s.pull_parallel, s.scan_depth), (8, 1));
         assert_eq!(s.editor, "code");
         assert!(s.auto_update);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rm-config-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn save_and_reload() {
+        let dir = temp_dir("roundtrip");
+        fs::write(dir.join("config.json"), "{}").unwrap();
+        let mut s = ConfigStore::load(dir.clone());
+        s.data.roots.push("D:\\Work".into());
+        s.save().unwrap();
+        assert!(!dir.join("config.json.tmp").exists());
+        let again = ConfigStore::load(dir.clone());
+        assert_eq!(again.data.roots, ["D:\\Work"]);
+        assert!(again.warning.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bom_and_corrupt_files() {
+        let dir = temp_dir("corrupt");
+        fs::write(dir.join("config.json"), "\u{feff}{\"roots\":[\"C:\\\\a\"]}").unwrap();
+        assert_eq!(ConfigStore::load(dir.clone()).data.roots, ["C:\\a"]);
+
+        fs::write(dir.join("config.json"), "{\"roots\":[\"C:\\\\a\"").unwrap();
+        let s = ConfigStore::load(dir.clone());
+        assert!(s.data.roots.is_empty());
+        let backup = s.warning.expect("backup path");
+        assert_eq!(fs::read_to_string(backup).unwrap(), "{\"roots\":[\"C:\\\\a\"");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -178,6 +178,50 @@ pub fn update_check_failed(e: &str) -> String {
     )
 }
 
+pub fn timed_out() -> &'static str {
+    pick(
+        "git stopped responding (no output for 90 seconds) and was stopped",
+        "git yanıt vermeyi bıraktı (90 saniye çıktı yok) ve durduruldu",
+    )
+}
+
+pub fn cancelled() -> &'static str {
+    pick("Cancelled", "İptal edildi")
+}
+
+pub fn host_key_unknown() -> &'static str {
+    pick(
+        "Unknown SSH host: connect once from a terminal to accept its key",
+        "Bilinmeyen SSH sunucusu: anahtarını kabul etmek için bir kez terminalden bağlanın",
+    )
+}
+
+pub fn invalid_folder_name() -> &'static str {
+    pick("Invalid folder name", "Geçersiz klasör adı")
+}
+
+pub fn page_not_available() -> &'static str {
+    pick(
+        "This page isn't available for this remote",
+        "Bu sayfa bu uzak adres için yok",
+    )
+}
+
+pub fn config_save_failed(e: &str) -> String {
+    pick(
+        format!("Couldn't save the settings: {e}"),
+        format!("Ayarlar kaydedilemedi: {e}"),
+    )
+}
+
+pub fn tray_show() -> &'static str {
+    pick("Show Repo Manager", "Repo Manager'ı göster")
+}
+
+pub fn tray_quit() -> &'static str {
+    pick("Quit", "Çıkış")
+}
+
 pub fn update_failed(e: &str) -> String {
     pick(
         format!("Update failed: {e}"),

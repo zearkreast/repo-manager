@@ -2,11 +2,14 @@
 //! Kept free of Tauri types so it can be unit-tested on its own.
 
 use crate::i18n;
+use crate::runner::{self, Failure};
 use serde::Serialize;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -14,43 +17,94 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Network commands run with --progress, so silence this long means a stall.
+pub const NETWORK_IDLE: Duration = Duration::from_secs(90);
+const LOCAL_IDLE: Duration = Duration::from_secs(120);
+
+/// `ssh -o BatchMode=yes` unless the user picked their own ssh (GIT_SSH,
+/// GIT_SSH_COMMAND or core.sshCommand), so a host-key or passphrase prompt
+/// fails at once instead of waiting in a console nobody can see.
+fn batch_ssh() -> Option<&'static str> {
+    static USE: OnceLock<bool> = OnceLock::new();
+    let use_it = *USE.get_or_init(|| {
+        if std::env::var_os("GIT_SSH").is_some() || std::env::var_os("GIT_SSH_COMMAND").is_some() {
+            return false;
+        }
+        let mut c = Command::new("git");
+        // Run outside any repo so only the global/system config is read.
+        c.current_dir(std::env::temp_dir())
+            .args(["config", "--get", "core.sshCommand"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        c.creation_flags(CREATE_NO_WINDOW);
+        !matches!(c.output(), Ok(o) if o.status.success() && !o.stdout.is_empty())
+    });
+    use_it.then_some("ssh -o BatchMode=yes -o ConnectTimeout=20")
+}
+
 /// Build a `git` command that never opens a console window and never blocks on a
-/// terminal prompt.
+/// terminal prompt. core.fsmonitor is off because git would run whatever command
+/// a repo's own config names there, on every automatic `git status`.
 pub fn git_cmd(dir: &Path) -> Command {
     let mut c = Command::new("git");
     c.current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=60",
+        ])
         .stdin(Stdio::null());
+    if let Some(ssh) = batch_ssh() {
+        c.env("GIT_SSH_COMMAND", ssh);
+    }
     #[cfg(windows)]
     c.creation_flags(CREATE_NO_WINDOW);
     c
 }
 
+pub fn failure_text(f: Failure) -> String {
+    match f {
+        Failure::Spawn(e) => i18n::git_failed(&e),
+        Failure::TimedOut => i18n::timed_out().into(),
+        Failure::Cancelled => i18n::cancelled().into(),
+    }
+}
+
 /// Run git and return trimmed stdout, or a readable error.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = git_cmd(dir)
-        .args(args)
-        .output()
-        .map_err(|e| i18n::git_failed(&e.to_string()))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let err = if err.is_empty() {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        } else {
-            err
-        };
-        Err(clean_error(&err))
+    git_with(dir, args, LOCAL_IDLE)
+}
+
+fn git_with(dir: &Path, args: &[&str], idle: Duration) -> Result<String, String> {
+    let mut c = git_cmd(dir);
+    c.args(args);
+    match runner::run(c, idle, None, |_| {}) {
+        Ok(o) if o.success => Ok(o.stdout.trim_end().to_string()),
+        Ok(o) => {
+            let err = o.stderr.trim();
+            let err = if err.is_empty() { o.stdout.trim() } else { err };
+            Err(clean_error(err))
+        }
+        Err(f) => Err(failure_text(f)),
     }
+}
+
+fn is_progress(l: &str) -> bool {
+    l.contains('%') && (l.contains("objects") || l.contains("deltas") || l.contains("files"))
 }
 
 fn clean_error(s: &str) -> String {
     let lines: Vec<&str> = s
-        .lines()
+        .split(['\r', '\n'])
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with("hint:"))
+        .filter(|l| !l.is_empty() && !l.starts_with("hint:") && !is_progress(l))
         .collect();
     let joined = lines.join("\n");
     if joined.is_empty() {
@@ -91,6 +145,8 @@ pub struct RepoInfo {
     pub has_readme: bool,
     pub last_commit: Option<LastCommit>,
     pub remote_url: Option<String>,
+    /// "github" | "gitlab" when the remote is one of those hosts
+    pub forge: Option<String>,
     pub error: Option<String>,
 }
 
@@ -139,6 +195,18 @@ pub fn parse_status_header(line: &str) -> StatusHeader {
     h
 }
 
+const COMMIT_FORMAT: &str = "--format=%h%x1f%s%x1f%an%x1f%ct";
+
+fn parse_commit(line: &str) -> Option<LastCommit> {
+    let p: Vec<&str> = line.split('\u{1f}').collect();
+    (p.len() == 4).then(|| LastCommit {
+        hash: p[0].into(),
+        subject: p[1].into(),
+        author: p[2].into(),
+        time: p[3].trim().parse().unwrap_or(0),
+    })
+}
+
 pub fn repo_info(dir: &Path, is_root: bool) -> RepoInfo {
     let name = dir
         .file_name()
@@ -167,26 +235,51 @@ pub fn repo_info(dir: &Path, is_root: bool) -> RepoInfo {
         Err(e) => info.error = Some(e),
     }
 
-    if let Ok(out) = git(dir, &["log", "-1", "--format=%h%x1f%s%x1f%an%x1f%ct"]) {
-        let p: Vec<&str> = out.split('\u{1f}').collect();
-        if p.len() == 4 {
-            info.last_commit = Some(LastCommit {
-                hash: p[0].into(),
-                subject: p[1].into(),
-                author: p[2].into(),
-                time: p[3].trim().parse().unwrap_or(0),
-            });
-        }
+    if let Ok(out) = git(dir, &["log", "-1", COMMIT_FORMAT]) {
+        info.last_commit = parse_commit(&out);
     }
 
-    info.remote_url = git(dir, &["remote", "get-url", "origin"])
-        .ok()
-        .filter(|s| !s.is_empty());
+    info.remote_url = remote_url(dir, info.upstream.as_deref());
+    info.forge = info.remote_url.as_deref().and_then(web_url).and_then(|u| forge_of(&u));
 
     let (desc, has_readme) = description(dir);
     info.description = desc;
     info.has_readme = has_readme;
     info
+}
+
+fn remotes(dir: &Path) -> Vec<String> {
+    git(dir, &["remote"])
+        .unwrap_or_default()
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The remote a ref like "upstream/feature/x" belongs to (longest match).
+fn remote_of<'a>(remotes: &'a [String], refname: &str) -> Option<&'a String> {
+    remotes
+        .iter()
+        .filter(|r| refname.len() > r.len() + 1 && refname.starts_with(r.as_str()) && refname.as_bytes()[r.len()] == b'/')
+        .max_by_key(|r| r.len())
+}
+
+/// origin if it exists, else the remote the branch tracks, else the first one.
+fn remote_url(dir: &Path, upstream: Option<&str>) -> Option<String> {
+    let list = remotes(dir);
+    let pick = if list.iter().any(|r| r == "origin") {
+        "origin".to_string()
+    } else {
+        upstream
+            .and_then(|u| remote_of(&list, u))
+            .or(list.first())?
+            .clone()
+    };
+    git(dir, &["remote", "get-url", &pick])
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|u| strip_credentials(&u))
 }
 
 pub struct Found {
@@ -225,10 +318,15 @@ fn subdirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// Repositories directly under `root`; with `depth` 2 also those one level
 /// inside sub-folders that are not repos themselves (grouped by that folder).
-pub fn scan(root: &Path, depth: u32) -> Result<Vec<Found>, String> {
+/// Folders in `hidden` (and everything under them) are skipped.
+pub fn scan(root: &Path, depth: u32, hidden: &[String]) -> Result<Vec<Found>, String> {
     let dirs = subdirs(root).map_err(|e| i18n::folder_unreadable(&e.to_string()))?;
+    let is_hidden = |p: &Path| hidden.iter().any(|h| same_path(Path::new(h), p));
     let mut found = Vec::new();
     for d in dirs {
+        if is_hidden(&d) {
+            continue;
+        }
         if is_repo(&d) {
             found.push(Found {
                 path: d,
@@ -237,7 +335,7 @@ pub fn scan(root: &Path, depth: u32) -> Result<Vec<Found>, String> {
         } else if depth >= 2 && descendable(&d) {
             let group = file_name(&d);
             for sub in subdirs(&d).unwrap_or_default() {
-                if is_repo(&sub) {
+                if is_repo(&sub) && !is_hidden(&sub) {
                     found.push(Found {
                         path: sub,
                         group: Some(group.clone()),
@@ -257,14 +355,13 @@ fn set_group(info: &mut RepoInfo, group: Option<String>) {
     info.group = group;
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    norm(a) == norm(b)
+/// Windows path equality: case-insensitive, either slash, no trailing slash.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    path_key(&a.to_string_lossy()) == path_key(&b.to_string_lossy())
+}
+
+pub fn path_key(p: &str) -> String {
+    p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
 /// The group a depth-2 scan would give `dir`, so single-repo refreshes keep
@@ -397,6 +494,11 @@ pub fn strip_inline_md(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A setext heading underline ("Title" followed by "=====" or "-----").
+fn is_setext(l: &str) -> bool {
+    l.len() >= 2 && (l.chars().all(|c| c == '=') || l.chars().all(|c| c == '-'))
+}
+
 /// The README's introduction: every paragraph before the first section
 /// heading / code block that follows real text (capped at ~1500 chars).
 pub fn summarize_readme(text: &str) -> String {
@@ -404,13 +506,23 @@ pub fn summarize_readme(text: &str) -> String {
     let mut cur: Vec<String> = Vec::new();
     let mut in_code = false;
     let mut in_html_comment = false;
+    let mut in_tag = false;
     let flush = |cur: &mut Vec<String>, paras: &mut Vec<String>| {
         if !cur.is_empty() {
             paras.push(cur.join(" "));
             cur.clear();
         }
     };
-    for raw in text.lines() {
+    let mut lines = text.lines().peekable();
+    if lines.peek().map(|l| l.trim()) == Some("---") {
+        lines.next();
+        for l in lines.by_ref() {
+            if matches!(l.trim(), "---" | "...") {
+                break;
+            }
+        }
+    }
+    for raw in lines {
         let l = raw.trim();
         if l.starts_with("```") || l.starts_with("~~~") {
             if !paras.is_empty() || !cur.is_empty() {
@@ -428,8 +540,21 @@ pub fn summarize_readme(text: &str) -> String {
             }
             continue;
         }
+        if in_tag {
+            if l.contains('>') {
+                in_tag = false;
+            }
+            continue;
+        }
         if l.starts_with("<!--") {
             in_html_comment = !l.contains("-->");
+            continue;
+        }
+        if is_setext(l) && !cur.is_empty() {
+            cur.clear();
+            if !paras.is_empty() {
+                break;
+            }
             continue;
         }
         if l.starts_with('#') || l.starts_with("---") || l.starts_with("===") || l.starts_with("***") {
@@ -438,8 +563,13 @@ pub fn summarize_readme(text: &str) -> String {
             }
             continue;
         }
-        let skip = l.starts_with('<')
-            || l.starts_with("[!")
+        if l.starts_with('<') {
+            // a tag split over several lines: skip its attribute lines too
+            in_tag = !l.contains('>');
+            flush(&mut cur, &mut paras);
+            continue;
+        }
+        let skip = l.starts_with("[!")
             || l.starts_with("![")
             || l.starts_with('|')
             || (l.starts_with('[') && l.contains("]: "));
@@ -497,6 +627,47 @@ fn git_description(dir: &Path) -> String {
     }
 }
 
+// ---------------------------------------------------------------- details
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChange {
+    /// porcelain v1 code, e.g. "M", "A", "??"
+    pub code: String,
+    pub path: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Detail {
+    /// Commits a pull would bring in (newest first, at most 30).
+    pub incoming: Vec<LastCommit>,
+    pub files: Vec<FileChange>,
+    /// Changed files beyond the ones listed.
+    pub more_files: u32,
+}
+
+pub fn detail(dir: &Path) -> Detail {
+    let incoming = git(dir, &["log", "-n", "30", COMMIT_FORMAT, "HEAD..@{u}"])
+        .map(|o| o.lines().filter_map(parse_commit).collect())
+        .unwrap_or_default();
+    let status = git(dir, &["status", "--porcelain=v1", "--untracked-files=normal"]).unwrap_or_default();
+    let all: Vec<FileChange> = status
+        .lines()
+        .filter(|l| l.len() > 3)
+        .map(|l| FileChange {
+            code: l[..2].trim().to_string(),
+            path: l[3..].trim_matches('"').to_string(),
+        })
+        .collect();
+    let more_files = all.len().saturating_sub(200) as u32;
+    Detail {
+        incoming,
+        files: all.into_iter().take(200).collect(),
+        more_files,
+    }
+}
+
 // ---------------------------------------------------------------- actions
 
 #[derive(Serialize, Clone, Debug)]
@@ -511,14 +682,14 @@ pub struct PullResult {
 
 pub fn pull(dir: &Path, is_root: bool) -> PullResult {
     let before = git(dir, &["rev-parse", "HEAD"]).ok();
-    let res = git(dir, &["pull", "--ff-only", "--no-rebase"]);
+    let res = git_with(dir, &["pull", "--ff-only", "--no-rebase", "--progress"], NETWORK_IDLE);
     let after = git(dir, &["rev-parse", "HEAD"]).ok();
     let repo = repo_info(dir, is_root);
     match res {
         Err(e) => PullResult {
             status: "error".into(),
             commits: 0,
-            message: friendly_pull_error(&e),
+            message: friendly_net_error(&e),
             repo,
         },
         Ok(_) if before == after => PullResult {
@@ -528,13 +699,15 @@ pub fn pull(dir: &Path, is_root: bool) -> PullResult {
             repo,
         },
         Ok(_) => {
-            let commits = match (&before, &after) {
-                (Some(b), Some(a)) => git(dir, &["rev-list", "--count", &format!("{b}..{a}")])
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                    .unwrap_or(0),
-                _ => 0,
+            let range = match (&before, &after) {
+                (Some(b), Some(a)) => Some(format!("{b}..{a}")),
+                (None, Some(a)) => Some(a.clone()),
+                _ => None,
             };
+            let commits = range
+                .and_then(|r| git(dir, &["rev-list", "--count", &r]).ok())
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
             PullResult {
                 status: "updated".into(),
                 commits,
@@ -545,7 +718,8 @@ pub fn pull(dir: &Path, is_root: bool) -> PullResult {
     }
 }
 
-fn friendly_pull_error(e: &str) -> String {
+/// Turn common pull/fetch/clone errors into a sentence a user can act on.
+pub fn friendly_net_error(e: &str) -> String {
     let low = e.to_lowercase();
     if low.contains("no tracking information") || low.contains("no such ref was fetched") {
         i18n::no_upstream().into()
@@ -553,9 +727,14 @@ fn friendly_pull_error(e: &str) -> String {
         i18n::diverged().into()
     } else if low.contains("would be overwritten") || low.contains("local changes") {
         i18n::local_changes_block_pull().into()
+    } else if low.contains("host key verification failed") {
+        i18n::host_key_unknown().into()
     } else if low.contains("could not read from remote") || low.contains("unable to access") {
         i18n::remote_unreachable(e)
-    } else if low.contains("authentication") || low.contains("terminal prompts disabled") {
+    } else if low.contains("authentication")
+        || low.contains("terminal prompts disabled")
+        || low.contains("permission denied (publickey")
+    {
         i18n::auth_required().into()
     } else {
         e.to_string()
@@ -563,7 +742,8 @@ fn friendly_pull_error(e: &str) -> String {
 }
 
 pub fn fetch(dir: &Path, is_root: bool) -> Result<RepoInfo, String> {
-    git(dir, &["fetch", "--all", "--prune"])?;
+    git_with(dir, &["fetch", "--all", "--prune", "--progress"], NETWORK_IDLE)
+        .map_err(|e| friendly_net_error(&e))?;
     Ok(repo_info(dir, is_root))
 }
 
@@ -577,21 +757,25 @@ pub struct Branches {
 
 pub fn branches(dir: &Path) -> Result<Branches, String> {
     let current = git(dir, &["branch", "--show-current"]).unwrap_or_default();
-    let local: Vec<String> = git(dir, &["branch", "--format=%(refname:short)"])?
-        .lines()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.starts_with('('))
-        .collect();
+    let mut local = Vec::new();
+    let mut tracked = Vec::new();
+    for l in git(dir, &["branch", "--format=%(refname:short)%09%(upstream:short)"])?.lines() {
+        let (name, up) = l.split_once('\t').unwrap_or((l, ""));
+        let name = name.trim();
+        if name.is_empty() || name.starts_with('(') {
+            continue;
+        }
+        local.push(name.to_string());
+        if !up.trim().is_empty() {
+            tracked.push(up.trim().to_string());
+        }
+    }
+    // A remote branch is hidden only when a local branch already tracks it.
     let remote: Vec<String> = git(dir, &["branch", "-r", "--format=%(refname:short)"])
         .unwrap_or_default()
         .lines()
         .map(|s| s.trim().to_string())
-        .filter(|s| {
-            !s.is_empty()
-                && !s.ends_with("/HEAD")
-                && s.contains('/')
-                && !local.iter().any(|l| s.split_once('/').map(|x| x.1) == Some(l.as_str()))
-        })
+        .filter(|s| !s.is_empty() && !s.ends_with("/HEAD") && s.contains('/') && !tracked.contains(s))
         .collect();
     Ok(Branches {
         current,
@@ -600,19 +784,33 @@ pub fn branches(dir: &Path) -> Result<Branches, String> {
     })
 }
 
+fn ref_exists(dir: &Path, r: &str) -> bool {
+    git(dir, &["rev-parse", "--verify", "--quiet", r]).is_ok()
+}
+
 pub fn checkout(dir: &Path, branch: &str, is_root: bool) -> Result<RepoInfo, String> {
     if branch.starts_with('-') {
         return Err(i18n::invalid_branch().into());
     }
-    // "origin/feature" -> create local tracking branch "feature"
-    let target = match git(dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]) {
-        Ok(_) => branch.to_string(),
-        Err(_) => branch
-            .split_once('/')
-            .map(|(_, b)| b.to_string())
-            .unwrap_or_else(|| branch.to_string()),
+    let res = if ref_exists(dir, &format!("refs/heads/{branch}")) {
+        git(dir, &["switch", branch])
+    } else if ref_exists(dir, &format!("refs/remotes/{branch}")) {
+        // "upstream/feature" -> local "feature" tracking exactly that remote,
+        // so two remotes with the same branch name don't confuse git's guess.
+        let list = remotes(dir);
+        let local = match remote_of(&list, branch) {
+            Some(r) => &branch[r.len() + 1..],
+            None => branch.split_once('/').map(|x| x.1).unwrap_or(branch),
+        };
+        if ref_exists(dir, &format!("refs/heads/{local}")) {
+            git(dir, &["switch", local])
+        } else {
+            git(dir, &["switch", "-c", local, "--track", branch])
+        }
+    } else {
+        git(dir, &["switch", branch])
     };
-    git(dir, &["switch", &target]).map_err(|e| {
+    res.map_err(|e| {
         if e.to_lowercase().contains("would be overwritten") {
             i18n::local_changes_block_checkout().into()
         } else {
@@ -627,10 +825,52 @@ pub fn clone_dir_name(url: &str) -> Option<String> {
     let u = url.trim().trim_end_matches('/');
     let u = u.strip_suffix(".git").unwrap_or(u);
     let last = u.rsplit(['/', ':', '\\']).next()?.trim();
-    if last.is_empty() || last == "." || last == ".." {
-        None
-    } else {
-        Some(last.to_string())
+    valid_dir_name(last).then(|| last.to_string())
+}
+
+/// A single folder name that can't escape the root or look like an option.
+pub fn valid_dir_name(n: &str) -> bool {
+    !n.is_empty()
+        && n != "."
+        && n != ".."
+        && !n.starts_with('-')
+        && !n.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+}
+
+/// Text that is very likely a git remote URL (used for the clipboard hint).
+pub fn looks_like_git_url(t: &str) -> bool {
+    if t.is_empty() || t.len() > 500 || t.contains(char::is_whitespace) {
+        return false;
+    }
+    if t.starts_with("ssh://") || t.starts_with("git://") {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("git@") {
+        return rest.contains(':');
+    }
+    if t.starts_with("https://") || t.starts_with("http://") {
+        if t.ends_with(".git") {
+            return true;
+        }
+        let Some(url) = web_url(t) else { return false };
+        let segments = url.splitn(4, '/').nth(3).map(|p| p.split('/').filter(|s| !s.is_empty()).count());
+        return forge_of(&url).is_some() && segments == Some(2);
+    }
+    false
+}
+
+/// Remove "user:token@" from an http(s) URL; other URLs come back unchanged.
+pub fn strip_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    if scheme != "http" && scheme != "https" {
+        return url.to_string();
+    }
+    let end = rest.find('/').unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}{}", &rest[at + 1..end], &rest[end..]),
+        None => url.to_string(),
     }
 }
 
@@ -639,11 +879,7 @@ pub fn web_url(remote: &str) -> Option<String> {
     let r = remote.trim();
     let r = r.strip_suffix(".git").unwrap_or(r);
     if r.starts_with("http://") || r.starts_with("https://") {
-        // drop embedded credentials
-        if let Some((scheme, rest)) = r.split_once("://") {
-            let rest = rest.split_once('@').map(|(_, h)| h).filter(|_| rest.find('@') < rest.find('/')).unwrap_or(rest);
-            return Some(format!("{scheme}://{rest}"));
-        }
+        return Some(strip_credentials(r));
     }
     if let Some(rest) = r.strip_prefix("ssh://") {
         let rest = rest.split_once('@').map(|(_, h)| h).unwrap_or(rest);
@@ -659,6 +895,35 @@ pub fn web_url(remote: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn host_of(web: &str) -> &str {
+    let rest = web.split_once("://").map(|x| x.1).unwrap_or(web);
+    rest.split('/').next().unwrap_or("")
+}
+
+pub fn forge_of(web: &str) -> Option<String> {
+    let host = host_of(web).to_lowercase();
+    if host == "github.com" || host.ends_with(".github.com") {
+        Some("github".into())
+    } else if host == "gitlab.com" || host.starts_with("gitlab.") {
+        Some("gitlab".into())
+    } else {
+        None
+    }
+}
+
+/// The pull-request or issues page of a GitHub/GitLab repository.
+pub fn forge_page(web: &str, page: &str) -> Option<String> {
+    let base = web.trim_end_matches('/');
+    let suffix = match (forge_of(base)?.as_str(), page) {
+        ("github", "pulls") => "/pulls",
+        ("github", "issues") => "/issues",
+        ("gitlab", "pulls") => "/-/merge_requests",
+        ("gitlab", "issues") => "/-/issues",
+        _ => return None,
+    };
+    Some(format!("{base}{suffix}"))
 }
 
 #[cfg(test)]
@@ -692,14 +957,50 @@ mod tests {
     }
 
     #[test]
+    fn readme_front_matter_setext_and_html() {
+        let t = "---\ntitle: x\nlayout: y\n---\n\nReal intro.\n\n## Next";
+        assert_eq!(summarize_readme(t), "Real intro.");
+        let t = "My Project\n==========\n\nDoes things.\n\nUsage\n-----\n\nrun it";
+        assert_eq!(summarize_readme(t), "Does things.");
+        let t = "<p align=\"center\">\n  <img\n    src=\"logo.png\"\n    width=\"120\">\n</p>\n\nThe intro.";
+        assert_eq!(summarize_readme(t), "The intro.");
+    }
+
+    #[test]
     fn urls() {
         assert_eq!(clone_dir_name("https://site.example/a/b.git").as_deref(), Some("b"));
         assert_eq!(clone_dir_name("git@github.com:u/repo.git").as_deref(), Some("repo"));
         assert_eq!(clone_dir_name("https://x/y/").as_deref(), Some("y"));
+        assert_eq!(clone_dir_name("https://x/-evil"), None);
         assert_eq!(web_url("git@github.com:u/repo.git").as_deref(), Some("https://github.com/u/repo"));
         assert_eq!(web_url("https://tok@gitlab.com/u/r.git").as_deref(), Some("https://gitlab.com/u/r"));
+        assert_eq!(web_url("https://user:tok@host").as_deref(), Some("https://host"));
+        assert_eq!(web_url("https://host/u/@scope/r").as_deref(), Some("https://host/u/@scope/r"));
         assert_eq!(web_url("ssh://git@host:22/u/r.git").as_deref(), Some("https://host/u/r"));
         assert_eq!(web_url("/local/path"), None);
+        assert_eq!(strip_credentials("https://a:b@h.example/x"), "https://h.example/x");
+        assert_eq!(strip_credentials("git@h:x/y"), "git@h:x/y");
+    }
+
+    #[test]
+    fn forges_and_clipboard() {
+        assert_eq!(forge_page("https://github.com/u/r", "pulls").as_deref(), Some("https://github.com/u/r/pulls"));
+        assert_eq!(forge_page("https://gitlab.com/u/r", "issues").as_deref(), Some("https://gitlab.com/u/r/-/issues"));
+        assert_eq!(forge_page("https://example.org/u/r", "pulls"), None);
+        assert!(looks_like_git_url("git@github.com:u/r.git"));
+        assert!(looks_like_git_url("https://github.com/u/r"));
+        assert!(looks_like_git_url("https://example.org/x/y.git"));
+        assert!(!looks_like_git_url("https://github.com/u/r/issues/3"));
+        assert!(!looks_like_git_url("hello world"));
+        assert!(!looks_like_git_url("https://news.example/article"));
+    }
+
+    #[test]
+    fn remote_matching() {
+        let list = vec!["origin".to_string(), "up".to_string(), "up/stream".to_string()];
+        assert_eq!(remote_of(&list, "up/stream/dev").map(String::as_str), Some("up/stream"));
+        assert_eq!(remote_of(&list, "up/dev").map(String::as_str), Some("up"));
+        assert_eq!(remote_of(&list, "origin"), None);
     }
 
     #[test]
@@ -708,6 +1009,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         for d in [
             "b-repo/.git",
+            "c-repo/.git",
             "Group/a-repo/.git",
             "Group/plain",
             ".hidden/x/.git",
@@ -715,15 +1017,17 @@ mod tests {
         ] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
-        let names = |depth| -> Vec<String> {
-            scan(&root, depth)
+        let names = |depth, hidden: &[String]| -> Vec<String> {
+            scan(&root, depth, hidden)
                 .unwrap()
                 .iter()
                 .map(Found::display_name)
                 .collect()
         };
-        assert_eq!(names(1), ["b-repo"]);
-        assert_eq!(names(2), ["b-repo", "Group/a-repo"]);
+        assert_eq!(names(1, &[]), ["b-repo", "c-repo"]);
+        assert_eq!(names(2, &[]), ["b-repo", "c-repo", "Group/a-repo"]);
+        let hide = [root.join("C-REPO").to_string_lossy().to_string()];
+        assert_eq!(names(1, &hide), ["b-repo"]);
         let roots = [root.to_string_lossy().to_string()];
         assert_eq!(
             group_for(&root.join("Group").join("a-repo"), &roots).as_deref(),
