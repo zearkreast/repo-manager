@@ -37,34 +37,42 @@ Source Codes (git)      ← listed with the "root" tag
 
 ## Features
 
-- **Safe pulls:** every pull is `git pull --ff-only`, so your local work is never merged or rebased. Common errors (no upstream, diverged branches, local changes, no access) are explained in plain words.
-- **Pull all:** pulls up to 8 repos at once (4 by default), with live progress on each row.
-- **At a glance:** branch, commits behind ↓ and ahead ↑, changed files and the last commit's age on every row.
-- **Description from the README:** the README's introduction shows next to each repo; **see** expands it in place. A double click opens the full README.
-- **Branch menu:** fetch, switch to a local branch, or check out a remote one as a tracking branch.
-- **Open in…:** Windows Terminal, PowerShell or Command Prompt; VS Code, Cursor, VSCodium, Zed or any editor command; the remote in your browser; the folder in Explorer.
-- **Clone:** paste a git address into **add:** and it is cloned into the selected folder with a progress bar.
-- **Background fetch:** optionally checks the remotes every 5 to 60 minutes and tells you which repos have new commits.
+- **Safe pulls:** every pull is `git pull --ff-only`, so your local work is never merged or rebased. Common errors (no upstream, diverged branches, local changes, no access, unknown SSH host) are explained in plain words.
+- **Pull all:** pulls up to 8 repos at once (4 by default), with live progress on each row and a progress line above the list. When a search or filter is active it pulls only what's shown.
+- **At a glance:** branch, commits behind ↓ and ahead ↑, changed files and the last commit's age on every row. Each folder in the sidebar shows how many of its repos have new commits.
+- **Filter and sort:** status chips (All, Behind, Changed, Ahead, Errors) and sorting by name, last commit or most behind. Pinned repos stay at the top.
+- **Select several:** Ctrl+click, Shift+click or the checkbox picks repos; the bar that appears pulls, fetches or opens a terminal for all of them.
+- **Details:** a double click shows the commits a pull would bring in, your changed files and the full README.
+- **Command palette:** `Ctrl+K` jumps to a repo or folder and runs actions from the keyboard.
+- **Branch menu:** fetch, switch to a local branch, or check out a remote one as a tracking branch (also with several remotes).
+- **Open in…:** Windows Terminal, PowerShell or Command Prompt; VS Code, Cursor, VSCodium, Zed or any editor command (with arguments); the remote, its pull/merge requests or issues in your browser; the folder in Explorer. Pin a repo or hide it from the list from the same menu.
+- **Clone:** paste a git address into **add:**, optionally pick the folder name, a branch or a shallow clone, and follow the progress bar. A clone can be cancelled. A git URL on your clipboard is offered when the window gets focus.
+- **Drag and drop:** drop a folder on the window to add it.
+- **Background fetch:** optionally checks the remotes every 5 to 60 minutes, tells you which repos have new commits and, while the window is in the background, shows a Windows notification.
+- **Tray and startup:** keep running in the system tray when the window is closed, and start with Windows. The window remembers its size and place.
+- **Never stuck:** a git command that stops responding (a hidden SSH prompt, a stalled connection) is stopped after 90 seconds of silence, and git commands on the same repo wait for each other.
+- **Activity log:** every pull, fetch, clone and checkout of the session in one list.
 - **Automatic updates:** the installed app checks GitHub for a new release and installs it after verifying its signature.
 - **English and Turkish:** follows the Windows display language; you can pick one under Settings.
-- **Small:** a single exe of a few megabytes that runs the `git` already on your PC.
+- **Small and private:** a single exe of a few megabytes that runs the `git` already on your PC and collects nothing. See the [privacy policy](PRIVACY.md).
 
-Shortcuts: `/` search · `Ctrl+R` fetch and refresh · `F5` rescan · `Ctrl+,` settings · `Esc` close.
+Shortcuts: `Ctrl+K` command palette · `/` search · `Ctrl+R` fetch and refresh · `F5` rescan · `Ctrl+A` select all shown · `Ctrl+,` settings · `Esc` close or clear the selection.
 
 <p align="center">
-  <img src="docs/screens/settings-en.png" width="720" alt="The Settings window on its Git page">
+  <img src="docs/screens/settings-en.png" width="720" alt="The Settings window on its General page">
 </p>
 
 ## Settings
 
 | Section | Options |
 |---|---|
-| General | Language (System, Türkçe, English) · Animations (System, Full, Reduced) |
-| Git | Repos pulled at once (1–8) · Background fetch (off, 5, 15, 30, 60 min) · Fetch on startup · Scan depth (1 or 2 levels) |
-| Tools | Terminal (Auto, Windows Terminal, PowerShell 7, Windows PowerShell, Command Prompt) · Editor (VS Code, Cursor, VSCodium, Zed or a custom command) |
+| General | Language (System, Türkçe, English) · Animations (System, Full, Reduced) · Keep running in the tray · Start with Windows · Notifications |
+| Git | Repos pulled at once (1–8) · Background fetch (off, 5, 15, 30, 60 min) · Fetch on startup · Scan depth (1 or 2 levels) · Hidden folders |
+| Tools | Terminal (Auto, Windows Terminal, PowerShell 7, Windows PowerShell, Command Prompt) · Editor (VS Code, Cursor, VSCodium, Zed or a custom command) · Suggest clone URLs from the clipboard |
 | Updates | Check automatically · Check now |
+| About | Version, build, license, source code and the privacy policy |
 
-Settings and the folder list are stored in `%APPDATA%\dev.repomanager.app\config.json`.
+Settings and the folder list are stored in `%APPDATA%\dev.repomanager.app\config.json`. The file is written atomically; if it ever can't be read, it is kept as `config.json.corrupt-<time>` and the app tells you.
 
 ## Install
 
@@ -87,11 +95,17 @@ This writes `src-tauri\target\release\repo-manager.exe` and the installer under 
 
 Unit tests: `cargo test --manifest-path src-tauri/Cargo.toml`.
 
-The interface is plain HTML, CSS and JavaScript in `src/`. Open `src/index.html` in a browser to see it with sample data; `?lang=en` or `?lang=tr` picks the language.
+The interface is plain HTML, CSS and JavaScript in `src/`. Serve the folder (for example `python -m http.server -d src`) and open it in a browser to see it with sample data; `?lang=en` or `?lang=tr` picks the language.
+
+The privacy policy shown inside the app lives in `src/privacy.en.md` and `src/privacy.tr.md`; keep them in step with `PRIVACY.md` and `PRIVACY.tr.md`.
 
 ### Releases
 
 Pushing a `v*` tag that matches the version in `src-tauri/tauri.conf.json` runs the Release workflow. It builds the installer and the portable exe, signs the update and publishes the release with `latest.json`, which installed copies read to update themselves. The workflow needs the `TAURI_SIGNING_PRIVATE_KEY` repository secret.
+
+## Privacy
+
+Repo Manager has no telemetry or accounts. It talks only to your git remotes and, for updates, to GitHub. Details: [PRIVACY.md](PRIVACY.md).
 
 ## License
 

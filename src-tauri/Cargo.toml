@@ -1,6 +1,6 @@
 [package]
 name = "repo-manager"
-version = "0.3.0"
+version = "0.4.0"
 description = "A lightweight desktop app that manages the git repos in a folder"
 edition = "2021"
 

@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="ambient" aria-hidden="true"><i class="orb o1"></i><i class="orb o2"></i><i class="orb o3"></i></div>
+  <div class="ambient" aria-hidden="true"><i class="orb o1"></i><i class="orb o2"></i></div>
 
   <div class="app">
     <header class="titlebar" data-tauri-drag-region>
@@ -49,16 +49,28 @@
             <input id="search" type="search" data-i18n-ph="search.ph" autocomplete="off" spellcheck="false">
             <kbd>/</kbd>
           </label>
-          <button class="btn icon" id="refresh" data-i18n-title="refresh.title">
-            <svg class="ic" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+          <button class="btn icon" id="openPalette" data-i18n-title="pal.title" data-i18n-aria="pal.title">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z"/></svg>
+          </button>
+          <button class="btn icon" id="refresh" data-i18n-title="refresh.title" data-i18n-aria="refresh.title">
+            <svg class="ic spin-ic" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
           </button>
           <button class="btn primary" id="pullAll">
             <svg class="ic spin-ic" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg>
-            <span data-i18n="pullAll"></span>
+            <span id="pullAllLabel" data-i18n="pullAll"></span>
           </button>
         </div>
 
+        <div class="filters" id="filters" hidden>
+          <div class="fchips" id="fchips" role="radiogroup" data-i18n-aria="filter.aria"></div>
+          <label class="sort">
+            <span data-i18n="sort.label"></span>
+            <span class="select"><select id="sortSel"></select><svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg></span>
+          </label>
+        </div>
+
         <section class="table" id="table">
+          <i class="pull-bar" id="pullBar"></i>
           <div class="thead">
             <span data-i18n="th.repo"></span>
             <span data-i18n="th.desc"></span>
@@ -66,11 +78,35 @@
           </div>
           <div class="tbody" id="rows"></div>
 
+          <div class="bulk" id="bulkBar" inert>
+            <span class="bulk-count" id="bulkCount"></span>
+            <button class="btn small primary" data-bulk="pull"><svg class="ic" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></svg><span data-i18n="sel.pull"></span></button>
+            <button class="btn small" data-bulk="fetch"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg><span data-i18n="sel.fetch"></span></button>
+            <button class="btn small" data-bulk="term"><svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9l3 3-3 3M13 15h4"/></svg><span data-i18n="sel.term"></span></button>
+            <button class="btn small icon" data-bulk="clear" data-i18n-title="sel.clear" data-i18n-aria="sel.clear"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+          </div>
+
+          <div class="clip-hint" id="clipHint" inert>
+            <span class="clip-lbl" data-i18n="clip.suggest"></span>
+            <code id="clipUrl"></code>
+            <button class="btn small primary" id="clipUse" data-i18n="clip.use"></button>
+            <button class="btn small icon" id="clipNo" data-i18n-title="clip.dismiss" data-i18n-aria="clip.dismiss"><svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+          </div>
+
+          <div class="add-opts" id="addOptsPanel" inert>
+            <label><span data-i18n="clone.name"></span><input class="text-in" id="cloneName" data-i18n-ph="clone.namePh" spellcheck="false" autocomplete="off"></label>
+            <label><span data-i18n="clone.branch"></span><input class="text-in" id="cloneBranch" data-i18n-ph="clone.branchPh" spellcheck="false" autocomplete="off"></label>
+            <label class="check"><input type="checkbox" id="cloneShallow"><span data-i18n="clone.shallow"></span></label>
+          </div>
+
           <form class="add-pill" id="addForm" autocomplete="off">
             <span class="add-label" data-i18n="add.label"></span>
             <input id="addUrl" type="text" data-i18n-ph="add.ph" spellcheck="false">
+            <button class="btn small icon add-opt-btn" type="button" id="addOpts" data-i18n-title="clone.options" data-i18n-aria="clone.options" aria-expanded="false">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+            </button>
             <button class="btn small primary" type="submit" id="addBtn">
-              <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="add.btn"></span>
+              <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span id="addBtnLabel" data-i18n="add.btn"></span>
             </button>
             <i class="add-progress" id="addProgress"></i>
           </form>
@@ -80,16 +116,20 @@
 
     <footer class="statusbar">
       <span class="build"><span data-i18n="status.build"></span> <i class="dot"></i> <code id="buildHash">—</code></span>
-      <span class="status-text" id="statusText"></span>
+      <span class="status-text" id="statusText" role="status" aria-live="polite"></span>
       <button class="update-pill" id="updatePill" hidden></button>
-      <span class="version"><b class="channel" id="channel">alpha</b><span id="version">v0.3.0</span></span>
+      <button class="status-btn" id="openLog"><svg class="ic" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg><span data-i18n="log.open"></span></button>
+      <span class="version"><b class="channel" id="channel">alpha</b><span id="version">v0.4.0</span></span>
     </footer>
   </div>
 
+  <div class="drop" id="drop" aria-hidden="true">
+    <div class="drop-card"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.6l2 2.2h7.4A2.5 2.5 0 0 1 21 9.7v7.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/><path d="M12 10.5v6M9 13.5h6"/></svg><span data-i18n="drop.hint"></span></div>
+  </div>
   <div class="scrim" id="scrim"></div>
-  <div class="modal" id="modal" role="dialog" aria-modal="true"></div>
-  <div class="popover" id="popover"></div>
-  <div class="toasts" id="toasts"></div>
+  <div class="modal" id="modal" role="dialog" inert></div>
+  <div class="popover" id="popover" inert></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
 
   <script src="i18n.js"></script>
   <script src="app.js"></script>
